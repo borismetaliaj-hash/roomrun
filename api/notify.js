@@ -7,7 +7,7 @@ const { Redis } = require('@upstash/redis');
 const redis = Redis.fromEnv();
 
 webpush.setVapidDetails(
-  'mailto:borismetaliaj@gmail.com',
+  process.env.VAPID_SUBJECT || 'https://roomrun.vercel.app',
   process.env.VAPID_PUBLIC_KEY,
   process.env.VAPID_PRIVATE_KEY
 );

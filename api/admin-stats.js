@@ -1,11 +1,9 @@
-// A private, read-only page for Boris to check how many people have signed up, who they are,
+// A private, read-only page for the app owner to check how many people have signed up, who they are,
 // and how many are paying subscribers — there's no separate admin account system, so this just
 // checks that whoever is asking is logged in as the one account that owns this app. Anyone else
 // hitting this URL (logged out, or logged in as a different email) gets a plain "not authorized"
 // page — nobody else's signup list is exposed.
-const { getUserFromRequest, redis } = require('../lib/auth');
-
-const OWNER_EMAIL = 'borismetaliaj@gmail.com';
+const { getUserFromRequest, redis, isOwnerEmail } = require('../lib/auth');
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -54,7 +52,7 @@ module.exports = async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   try {
     const user = await getUserFromRequest(req);
-    if (!user || user.email !== OWNER_EMAIL) {
+    if (!user || !isOwnerEmail(user.email)) {
       res.status(401).send(page('<h1>Not authorized</h1><p class="note">Log in to Roomrun with your own account first, then reload this page.</p>'));
       return;
     }
@@ -98,7 +96,7 @@ module.exports = async function handler(req, res) {
       </div>
       <h2>Everyone who's signed up</h2>
       ${total ? `<table><thead><tr><th>Email</th><th>Joined</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="empty">Nobody yet.</div>'}
-      <p class="note">Only you can see this page — it checks you're logged in as ${escapeHtml(OWNER_EMAIL)}. For payments (refunds, receipts, exact revenue) use your Stripe dashboard instead.</p>
+      <p class="note">Only you can see this page — it checks you're logged in as the owner account. For payments (refunds, receipts, exact revenue) use your Stripe dashboard instead.</p>
     `));
   } catch (e) {
     console.error('admin-stats error', e);

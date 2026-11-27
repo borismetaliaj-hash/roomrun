@@ -40,7 +40,7 @@ let vapidConfigured = false;
 try {
   if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
     webpush.setVapidDetails(
-      process.env.VAPID_SUBJECT || 'mailto:borismetaliaj@gmail.com',
+      process.env.VAPID_SUBJECT || 'https://roomrun.vercel.app',
       process.env.VAPID_PUBLIC_KEY,
       process.env.VAPID_PRIVATE_KEY
     );
@@ -60,6 +60,7 @@ function listingId(item) {
 // How long the "New" badge stays on a listing after it first appears — see the firstseen
 // tracking below and the isNew flag attached to the response just before it goes out.
 const NEW_BADGE_WINDOW_MS = 4 * 24 * 60 * 60 * 1000;
+const RELIST_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
 
 // A subscriber's stored notification preferences (bedrooms / price range / agencies) —
 // null/empty on any field means "no restriction on that field". Missing data on the
@@ -314,7 +315,7 @@ async function getChromiumReady() {
 // Both JS-rendered sources used to launch their own full Chromium instance — two cold
 // browser launches per request was most of the "refresh is slow" complaint. They now share
 // a single browser (separate tabs), and the whole scrape result is cached in Redis for
-// CACHE_TTL_SECONDS (see bottom of file) so most requests skip Chromium entirely.
+// the stored result (see getSourceData) so most requests skip Chromium entirely.
 let sharedBrowserPromise = null;
 async function getSharedBrowser() {
   if (!sharedBrowserPromise) {
@@ -393,7 +394,7 @@ function parseStudentpadCount(text) {
 // --- HMJ Properties: plain HTML (no JS needed), landmark-scanned rather than assuming exact
 // heading markup, since html-to-text's rendering of this WordPress theme wasn't testable ahead
 // of deploy. Anchors on "Status for 202x: AVAILABLE" lines, then scans backward for the nearest
-// "(N BEDS)" tag, address text and permalink URL. Best-effort — flag to Boris if entries look off.
+// "(N BEDS)" tag, address text and permalink URL. Best-effort — flag to the owner if entries look off.
 function parseHMJ(text) {
   const lines = text.split('\n').map(l => l.trim());
   const results = [];
@@ -549,7 +550,7 @@ function parseFramptonRoebuck(text) {
 }
 
 // --- 2Let Agency (York): landmark on a "BEDS BATHS (url)" line, followed by an address line and
-// a price line. Best-effort — flag to Boris if entries look off.
+// a price line. Best-effort — flag to the owner if entries look off.
 function parse2Let(text) {
   const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
   const results = [];
@@ -573,7 +574,7 @@ function parse2Let(text) {
 
 // --- Peter Moore Lets (Bath): modeled on their "N Bedroom [Type]" card + VIEW PROPERTY link
 // pattern. Their site currently shows nothing available for 2026/27, so this parser is UNTESTED
-// against a real live listing — flag to Boris the first time this returns something.
+// against a real live listing — flag to the owner the first time this returns something.
 function parsePeterMoore(text) {
   const re = /(\d+)\s*Bedroom\s*(House|Flat|Maisonette|Apartment)[\s\S]*?VIEW\s*PROPER?TY\s*\((https:\/\/www\.studentaccommodationbath\.com\/[^\)]+)\)/gi;
   const results = [];
@@ -609,7 +610,7 @@ function parsePeterMoore(text) {
 // address text and URL — the very first link on each card is a thumbnail-image anchor with no
 // real link text (html-to-text renders its href as if it were the text, same issue documented
 // in parseStandProperty above), so this specifically skips any "address" that's just a bare
-// URL and keeps walking backward until it finds real text. Best-effort — flag to Boris if
+// URL and keeps walking backward until it finds real text. Best-effort — flag to the owner if
 // entries look off, since this wasn't testable against a live Vercel deploy before shipping.
 function parseAlba(text) {
   const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
@@ -678,7 +679,7 @@ const CITY_SOURCES = {
     // returned was a bare "N rooms listed" count with no address/price a student could act on.
     // Cutting it removes one Chromium page-navigation per scrape without losing real listings.
     {
-      name: 'Lawson & Thompson', url: 'https://www.lawsonthompson.co.uk/student-lettings/',
+      name: 'Lawson & Thompson', url: 'https://www.lawsonthompson.co.uk/student-lettings/', heavy: true,
       run: async () => parseLawsonThompson(await fetchRenderedText('https://www.lawsonthompson.co.uk/student-lettings/', 1500))
         .map(i => ({ source: 'Lawson & Thompson', tag: 'src-lt', address: i.address, beds: i.beds ?? null, baths: null, price: i.status, priceValue: null, url: i.url, contactEmail: 'info@lawsonthompson.co.uk' }))
     },
@@ -861,18 +862,37 @@ const STATIC_LISTINGS = {
   ]
 };
 
+// The hand-typed snapshot above can't be kept live (those portals forbid automated checks), and
+// it had gone months stale — showing places that were let long ago. The app now only shows
+// listings it re-checks itself, so a taken place disappears within minutes. The data is kept
+// here so it can be switched back on, but it's off by default. The app links out to those
+// portals' own searches instead (see index.html).
+const INCLUDE_STATIC_SNAPSHOTS = false;
+
 function getStaticListings(city) {
+  if (!INCLUDE_STATIC_SNAPSHOTS) return [];
   const list = STATIC_LISTINGS[city] || [];
   return list.map((x) => ({ ...x, priceValue: parsePrice(x.price) }));
 }
 
-// How long a scraped result stays "fresh" before the next request triggers a real re-check.
-// Community ("Added by students") listings are never cached — they're a cheap Redis read and
-// should show up immediately after someone submits one, not wait for the next scrape window.
-// Shortened from 5 minutes: background/initial loads still hit this cache for a fast page
-// load, but the Refresh button now sends force=1 and skips straight past it (see handler below),
-// so "click Refresh" always means a real, right-now check rather than up-to-5-minute-old data.
-const CACHE_TTL_SECONDS = 150; // 2.5 minutes
+// --- Freshness rules ---------------------------------------------------------------------
+// A background scheduler (GitHub Actions, see .github/workflows/refresh-listings.yml) pings
+// /api/listings?refresh=1 every few minutes, so agencies get re-checked on a steady cadence
+// even when nobody has the app open. That's what lets a new place trigger a notification, and
+// a let place drop off the list, within minutes instead of waiting for someone to visit.
+const BACKGROUND_MIN_GAP_MS = 4 * 60 * 1000;     // scheduler pings: at most one real check per 4 min
+const VISITOR_MAX_AGE_MS = 6 * 60 * 1000;        // a normal page load re-checks if data is older than this
+const MANUAL_MIN_GAP_MS = 60 * 1000;             // Refresh button: at most one real check per minute
+const HEAVY_SOURCE_MIN_GAP_MS = 20 * 60 * 1000;  // headless-Chromium sources: at most every 20 min (CPU cost)
+const LAST_GOOD_MAX_AGE_MS = 45 * 60 * 1000;     // if a site errors, keep its last good list at most this long
+const CACHE_KEEP_SECONDS = 6 * 60 * 60;          // how long the last result is kept in Redis at all
+const SCRAPE_LOCK_SECONDS = 75;
+
+// Anything an agency marks as taken never shows, whichever parser it came through.
+const TAKEN_RE = /\b(let agreed|under offer|already let|tenancy agreed|has been let|now let|let subject to contract|reserved|unavailable|no longer available)\b/i;
+function isTaken(item) {
+  return TAKEN_RE.test([item.price, item.status, item.address].filter(Boolean).join(' '));
+}
 
 function withHardCap(promise, ms, label) {
   return Promise.race([
@@ -881,50 +901,84 @@ function withHardCap(promise, ms, label) {
   ]);
 }
 
-async function scrapeLive(sources) {
-  const listings = [];
+// Checks every source for a city. `prev` is the last stored result (may be null or an older
+// format without bySource). Per source:
+//  - success: its listings are exactly what the site shows right now, so anything let or
+//    removed since the last check disappears immediately;
+//  - error: reuse that source's last good listings for up to LAST_GOOD_MAX_AGE_MS, so one
+//    flaky request doesn't make a whole agency blink off the list (and back on, later);
+//  - heavy (Chromium) sources are re-checked at most every HEAVY_SOURCE_MIN_GAP_MS.
+async function scrapeLive(sources, prev, now) {
+  now = now || Date.now();
+  const prevBy = (prev && prev.bySource) || {};
+  const bySource = {};
   const errors = [];
   await Promise.all(sources.map(async (src) => {
+    const old = prevBy[src.name];
+    if (src.heavy && old && old.lastOkAt && (now - old.lastOkAt) < HEAVY_SOURCE_MIN_GAP_MS) {
+      bySource[src.name] = old;
+      return;
+    }
     try {
-      // 18s hard cap per source (covers puppeteer-based sources too) so a single stuck
-      // site can never drag the whole refresh out — it just gets reported as an error
-      // and everything else still comes back fast.
-      listings.push(...(await withHardCap(src.run(), 18000, src.name)));
+      // 18s hard cap per source so a single stuck site can never drag the whole refresh out.
+      const got = await withHardCap(src.run(), 18000, src.name);
+      bySource[src.name] = { listings: got.filter((i) => !isTaken(i)), lastOkAt: now };
     } catch (e) {
-      // Include a snippet of the stack, not just e.message, since JS-rendered sources
-      // (Lawson & Thompson, Studentpad) fail inside puppeteer/chromium and a bare message
-      // like "Timed out" or "Protocol error" isn't enough to diagnose remotely.
       const detail = e && e.stack ? String(e.stack).split('\n').slice(0, 3).join(' | ') : String((e && e.message) || e);
-      errors.push({ source: src.name, error: detail });
+      if (old && old.lastOkAt && (now - old.lastOkAt) < LAST_GOOD_MAX_AGE_MS) {
+        bySource[src.name] = old;
+        errors.push({ source: src.name, error: detail, usingLastGood: true });
+      } else {
+        bySource[src.name] = { listings: [], lastOkAt: (old && old.lastOkAt) || null };
+        errors.push({ source: src.name, error: detail });
+      }
     }
   }));
-  await closeSharedBrowser();
-  return { listings, errors, checkedAt: new Date().toISOString() };
+  try { await closeSharedBrowser(); } catch (e) {}
+  const listings = sources.flatMap((src) => (bySource[src.name] && bySource[src.name].listings) || []);
+  return { listings, bySource, errors, checkedAt: new Date(now).toISOString() };
 }
 
-async function getSourceData(city, sources, force) {
-  const cacheKey = 'srccache:' + city;
-  if (!force) {
-    try {
-      const cached = await redis.get(cacheKey);
-      if (cached) {
-        const parsed = typeof cached === 'string' ? JSON.parse(cached) : cached;
-        return { ...parsed, isFreshScrape: false };
-      }
-    } catch (e) {
-      // Redis unreachable, fall through to a live scrape rather than failing the request.
-    }
-  }
-  const fresh = await scrapeLive(sources);
+async function readCache(city) {
   try {
-    await redis.set(cacheKey, JSON.stringify(fresh), { ex: CACHE_TTL_SECONDS });
+    const cached = await redis.get('srccache:' + city);
+    if (!cached) return null;
+    return typeof cached === 'string' ? JSON.parse(cached) : cached;
   } catch (e) {
-    // Caching is best-effort; a failed write just means the next request scrapes live again.
+    return null;
   }
-  // isFreshScrape tells the handler this call actually hit the network rather than returning
-  // a cached result — the new-listing check below only needs to run once per real scrape, not
-  // once per page load (see handler).
-  return { ...fresh, isFreshScrape: true };
+}
+
+// mode: 'visitor' (normal page load / auto-refresh), 'manual' (Refresh button) or
+// 'background' (scheduler / Vercel cron). Returns the stored result unless it's older than
+// that mode allows, in which case it re-checks the agencies. A short Redis lock makes sure
+// two requests landing together don't both scrape.
+async function getSourceData(city, sources, mode) {
+  const cached = await readCache(city);
+  const age = cached && cached.checkedAt ? Date.now() - Date.parse(cached.checkedAt) : Infinity;
+  const maxAge = mode === 'background' ? BACKGROUND_MIN_GAP_MS : mode === 'manual' ? MANUAL_MIN_GAP_MS : VISITOR_MAX_AGE_MS;
+  if (cached && age < maxAge) return { ...cached, isFreshScrape: false };
+
+  const lockKey = 'scrapelock:' + city;
+  let gotLock = true;
+  try {
+    gotLock = (await redis.set(lockKey, String(Date.now()), { nx: true, ex: SCRAPE_LOCK_SECONDS })) === 'OK';
+  } catch (e) {
+    gotLock = true; // Redis down: just scrape
+  }
+  if (!gotLock && cached) return { ...cached, isFreshScrape: false };
+
+  try {
+    const fresh = await scrapeLive(sources, cached);
+    try {
+      await redis.set('srccache:' + city, JSON.stringify(fresh), { ex: CACHE_KEEP_SECONDS });
+    } catch (e) {}
+    // isFreshScrape tells the handler this call actually hit the network, so the new-listing
+    // check below runs once per real check, not once per page load.
+    return { ...fresh, isFreshScrape: true };
+  } finally {
+    if (gotLock) { try { await redis.del(lockKey); } catch (e) {} }
+  }
 }
 
 // Public, cache-only listing count for the pre-signup landing page (see api/listing-count.js).
@@ -977,7 +1031,15 @@ module.exports = async (req, res) => {
     return;
   }
 
-  if (!isBackgroundRefresh(req)) {
+  // ?refresh=1 — public, rate-limited "go and check the agencies now" trigger for the
+  // background scheduler. It never returns listings (just a count + timestamp), and it can't
+  // make the app check more than once per BACKGROUND_MIN_GAP_MS however often it's called, so
+  // it needs no secret and can't be used to see listings without an account.
+  if (req.query && (req.query.refresh === '1' || req.query.refresh === 'true')) {
+    req.isPublicRefresh = true;
+  }
+
+  if (!isBackgroundRefresh(req) && !req.isPublicRefresh) {
     const user = await getUserFromRequest(req).catch(() => null);
     const status = userStatus(user);
     if (!status.accessGranted) {
@@ -992,9 +1054,10 @@ module.exports = async (req, res) => {
   const city = (req.query && req.query.city) || 'St Andrews';
   const sources = CITY_SOURCES[city] || [];
   const force = req.query && (req.query.force === '1' || req.query.force === 'true');
+  const mode = (req.isPublicRefresh || isBackgroundRefresh(req)) ? 'background' : force ? 'manual' : 'visitor';
 
   const [sourceData, communityListings] = await Promise.all([
-    getSourceData(city, sources, force),
+    getSourceData(city, sources, mode),
     getCommunityListings(city)
   ]);
 
@@ -1011,8 +1074,8 @@ module.exports = async (req, res) => {
   // ~2 days, not part of the live scrape) or a new student-submitted listing either. Moved
   // here so it diffs the *full* list actually shown on the dashboard against what was seen
   // last time, regardless of which of the three sources it came from. Still gated to real
-  // scrapes (isFreshScrape), so it runs at most once per CACHE_TTL_SECONDS from page-load
-  // traffic, plus once a day guaranteed via the cron even with zero visitors.
+  // scrapes (isFreshScrape), so it runs once per real agency check (every few minutes via the
+  // background scheduler, see getSourceData).
   //
   // Uses a new Redis key ('lastseen2') rather than reusing the old 'lastseen' one — that old
   // key only ever held live-agency ids, so comparing today's full combined list against it
@@ -1039,13 +1102,28 @@ module.exports = async (req, res) => {
             const firstSeenKey = 'firstseen:' + city;
             const firstSeenNeverRun = (await redis.exists(firstSeenKey).catch(() => 1)) === 0;
             const firstSeenStamp = firstSeenNeverRun ? (Date.now() - NEW_BADGE_WINDOW_MS - 1000) : Date.now();
+            // lastpresent: when each listing was last actually on the list. A place that was let,
+            // vanished for RELIST_AFTER_MS and then comes back (next year's let) counts as new again.
+            const presentKey = 'lastpresent:' + city;
+            const lastPresent = (await redis.hgetall(presentKey).catch(() => null)) || {};
+            const nowTs = Date.now();
+            // Time of the previous real check = the newest "last present" stamp. A relist needs the
+            // place to have been missing for RELIST_AFTER_MS *of actual checks*, so a scheduler
+            // outage can never make every listing look relisted at once.
+            const prevCheckTs = Math.max(0, ...Object.values(lastPresent).map(Number).filter(Number.isFinite));
             const newItems = [];
+            const presentUpdate = {};
             for (const item of allListings) {
                       const id = listingId(item);
                       const added = await redis.sadd(seenKey, id).catch(() => 0);
-                      if (added === 1 && !isFirstEverRun) newItems.push(item);
-                      await redis.hsetnx(firstSeenKey, id, firstSeenStamp).catch(() => {});
+                      const lp = Number(lastPresent[id]);
+                      const isRelist = added !== 1 && Number.isFinite(lp) && (prevCheckTs - lp) > RELIST_AFTER_MS;
+                      if ((added === 1 || isRelist) && !isFirstEverRun) newItems.push(item);
+                      if (isRelist) await redis.hset(firstSeenKey, { [id]: nowTs }).catch(() => {});
+                      else await redis.hsetnx(firstSeenKey, id, firstSeenStamp).catch(() => {});
+                      presentUpdate[id] = nowTs;
             }
+            if (Object.keys(presentUpdate).length) await redis.hset(presentKey, presentUpdate).catch(() => {});
       if (newItems.length && newItems.length < allListings.length) {
         await notifyNewListings(city, newItems);
       }
@@ -1071,6 +1149,11 @@ module.exports = async (req, res) => {
           // ignore — badge just won't show for this response
     }
   
+  if (req.isPublicRefresh) {
+    res.status(200).json({ ok: true, checked: sourceData.isFreshScrape, count: allListings.length, checkedAt: sourceData.checkedAt });
+    return;
+  }
+
   res.status(200).json({
     listings: allListings,
     errors: sourceData.errors,
@@ -1079,3 +1162,4 @@ module.exports = async (req, res) => {
 };
 
 module.exports.getListingCount = getListingCount;
+module.exports._test = { CITY_SOURCES, scrapeLive, isTaken };

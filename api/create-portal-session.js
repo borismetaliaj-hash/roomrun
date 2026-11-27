@@ -1,5 +1,5 @@
 // Lets a logged-in, subscribed user manage or cancel their own subscription without emailing
-// Boris to do it manually in the Stripe dashboard. Stripe hosts the whole update-card/
+// the owner to do it manually in the Stripe dashboard. Stripe hosts the whole update-card/
 // cancel-subscription UI itself (the "Customer Portal") — this endpoint just opens a session
 // for the current user's Stripe customer and hands back the URL to redirect to.
 //

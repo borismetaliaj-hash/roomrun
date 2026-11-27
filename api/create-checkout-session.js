@@ -25,14 +25,14 @@ module.exports = async function handler(req, res) {
     // whichever is true). This keeps there being exactly one trial clock per email, ever —
     // logging out/in never restarts it, and neither does subscribing, cancelling, or resubscribing.
 
-    // Boris's Stripe account has "Managed Payments" enabled, which requires API version
+    // The Stripe account has "Managed Payments" enabled, which requires API version
     // 2025-03-31.basil or newer — the installed stripe-node library defaults to an older
     // pinned version (2025-02-24.acacia) that Stripe now rejects outright for this account
     // ("Managed Payments is not supported on API version..."). Pinning it here explicitly
     // avoids depending on whatever version happens to ship with the library.
     const stripe = Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: '2025-03-31.basil' });
 
-    // Some accounts (Boris's included) got a stripeCustomerId saved while the app was
+    // Some accounts (the owner's included) got a stripeCustomerId saved while the app was
     // still pointed at Stripe test mode. That ID doesn't exist under the live secret key,
     // so Stripe throws "No such customer" (resource_missing) on checkout — a real live
     // customer just never got created for these users when we switched to live mode.

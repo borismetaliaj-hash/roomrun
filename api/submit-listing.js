@@ -12,7 +12,7 @@
 //
 // DELETE support added the same day: no moderation queue means a bad/spam/test entry has no
 // other way to come down short of touching Redis directly. Originally gated by the same
-// owner-only login check as admin-stats.js (getUserFromRequest + OWNER_EMAIL).
+// owner-only login check as admin-stats.js (getUserFromRequest + isOwnerEmail).
 //
 // Self-service removal added 2026-08-04: the POST response now hands back the entry's id,
 // which index.html remembers in localStorage on the submitter's own device. That id is never
@@ -21,10 +21,9 @@
 // remove their own listing. The owner-login path is kept as a fallback for clearing spam/junk
 // by address if the id is ever lost.
 const { Redis } = require('@upstash/redis');
-const { getUserFromRequest } = require('../lib/auth');
+const { getUserFromRequest, isOwnerEmail } = require('../lib/auth');
 const redis = Redis.fromEnv();
 
-const OWNER_EMAIL = 'borismetaliaj@gmail.com';
 
 module.exports = async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -49,7 +48,7 @@ module.exports = async (req, res) => {
       let authorized = !!id;
       if (!authorized) {
         const user = await getUserFromRequest(req).catch(() => null);
-        authorized = !!user && user.email === OWNER_EMAIL;
+        authorized = !!user && isOwnerEmail(user.email);
       }
       if (!authorized) {
         res.status(401).json({ error: 'Not authorized' });
