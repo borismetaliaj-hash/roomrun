@@ -1,0 +1,16 @@
+name: Check agencies
+
+on:
+  schedule:
+    - cron: '*/5 7-23 * * *'
+    - cron: '*/20 0-6 * * *'
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ask Roomrun to check the agencies
+        run: |
+          curl -fsS --max-time 120 "https://roomrun.vercel.app/api/listings?city=St%20Andrews&refresh=1"
